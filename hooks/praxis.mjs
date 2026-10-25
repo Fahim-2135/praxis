@@ -9,9 +9,10 @@
 //   - session.start   registers /praxis and starts a background scan of the history
 //   - turn.complete   refreshes the profile in the background after each answer
 //   - ui.render       draws the profile pane, and one line above the prompt
-//   - tool.call       holds irreversible shell commands for the person's explicit go-ahead, and
+//   - tool.call       sets irreversible shell commands aside until the person's "ok" (src/held.mjs), and
 //                     after a step that triggers one of the person's rules, tells Claude the next
 //                     step ("Make it a rule" in the pane; src/rules.mjs)
+//   - prompt.submit   the person's own "ok" lets the held commands through
 //
 // In a background agent's run (CREW_WORKER or BRAIN_WORKER set) the mod stands aside: nobody is
 // there to answer the safety hold, so it would block every irreversible command, and those runs
@@ -27,6 +28,7 @@ import { shareCard, bandText, wittyRequest, cleanWitty } from "../src/profile/ca
 import { inspectCommand } from "../src/safety.mjs";
 import { normalize } from "../src/normalize.mjs";
 import { ruleBehaviour, ruleFrom, ruleNote, rulesAfter } from "../src/rules.mjs";
+import { approveAll, approvedNote, heldBand, heldDeny, hold, isGoAhead, take, waiting } from "../src/held.mjs";
 
 const PANE = "praxis";
 
@@ -44,7 +46,11 @@ let profile = null;
 let lastScanAt = 0;
 let witty = null;
 let wittyPending = false;
-let settings = { quiet: false };
+// hold: "later" sets irreversible commands aside until the person's "ok" (default); "now" asks mid-task, as Praxis 2.0
+// did. Fahim, 2026-10-25: the mid-task question froze bypass-mode work for hours while nobody was at the screen.
+let settings = { quiet: false, hold: "later" };
+/** Irreversible commands set aside this session and earlier (src/held.mjs). */
+let held = [];
 /** Habits the person turned into rules (src/rules.mjs). */
 let rules = [];
 /** A background agent's run: the mod does nothing. */
@@ -58,6 +64,8 @@ export function register(on) {
     if (saved && typeof saved === "object") settings = { ...settings, ...saved };
     const savedRules = await $.store.get("rules");
     if (Array.isArray(savedRules)) rules = savedRules;
+    const savedHeld = await $.store.get("held");
+    if (Array.isArray(savedHeld)) held = savedHeld;
     const cached = await $.store.get("witty");
     if (cached && typeof cached.text === "string") witty = cached;
 
@@ -68,7 +76,7 @@ export function register(on) {
       await $.command.register({
         name: "praxis",
         description: "See what your Claude Code history says about how you work",
-        argumentHint: "[share | rescan | quiet | loud]",
+        argumentHint: "[share | rescan | quiet | loud | held | ask now | ask later]",
         immediate: true,
       });
     } catch (err) {
@@ -117,6 +125,25 @@ export function register(on) {
       };
     }
 
+    if (arg === "held") {
+      const list = waiting(held, await $.clock.now());
+      return {
+        text: list.length
+          ? `Set aside, waiting for your "ok":\n${list.map((h) => `- ${h.command} (${h.reason})`).join("\n")}`
+          : "Nothing is set aside.",
+      };
+    }
+    if (arg === "ask now" || arg === "ask later") {
+      settings = { ...settings, hold: arg === "ask now" ? "now" : "later" };
+      await $.store.set("settings", settings);
+      return {
+        text:
+          settings.hold === "now"
+            ? "Praxis asks about a risky command the moment it comes up."
+            : 'Praxis sets risky commands aside and asks once at the end: reply "ok" to run them.',
+      };
+    }
+
     await $.ui.open({ id: PANE, title: "Praxis", focus: true, closeOnEscape: true });
     if (profile && !witty && !wittyPending) $.clock.after(0, () => fetchWitty($));
     return {};
@@ -158,6 +185,11 @@ export function register(on) {
   });
 
   on("ui.render", { component: "AbovePrompt" }, async ($, e, next) => {
+    const pending = worker ? 0 : waiting(held, await $.clock.now()).length;
+    if (pending) {
+      const { Text } = $.ui.resolve(e);
+      return Text({ color: "yellow", wrap: "truncate-end", children: [heldBand(pending)] });
+    }
     if (
       worker ||
       settings.quiet ||
@@ -184,8 +216,24 @@ export function register(on) {
 
   on("tool.call", { tool: ["Bash", "PowerShell"] }, async ($, e, next) => {
     if (worker) return next(e);
-    const hit = inspectCommand(String(e.command ?? ""));
+    const command = String(e.command ?? "");
+    const hit = inspectCommand(command);
     if (!hit) return next(e);
+
+    if (settings.hold !== "now") {
+      const now = await $.clock.now();
+      const taken = take(held, command, now);
+      held = taken.list;
+      if (taken.ok) {
+        await $.store.set("held", held);
+        $.ui.invalidate("ui.render");
+        return next(e);                                  // the person said "ok" to this exact command
+      }
+      held = hold(held, command, hit, now);
+      await $.store.set("held", held);
+      $.ui.invalidate("ui.render");
+      return { deny: heldDeny(hit, waiting(held, now).length) };
+    }
 
     let answer = "Don't run it";
     try {
@@ -202,6 +250,19 @@ export function register(on) {
       };
     }
     return next(e);
+  });
+
+  // The person's own "ok" (typed at the prompt or sent from their phone, never a plugin's or Claude's words) lets the
+  // held commands through, each once and exactly as written.
+  on("prompt.submit", async ($, e, next) => {
+    if (worker) return next(e);
+    const now = await $.clock.now();
+    const list = waiting(held, now);
+    if (!list.length || !isGoAhead(e.text, e.origin)) return next(e);
+    held = approveAll(held, now);
+    await $.store.set("held", held);
+    $.ui.invalidate("ui.render");
+    return next({ ...e, context: [...(e.context ?? []), approvedNote(list)] });
   });
 }
 

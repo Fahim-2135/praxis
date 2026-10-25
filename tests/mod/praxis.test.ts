@@ -154,24 +154,64 @@ function answerQuestion(on, answer: string, ran: string[]) {
   });
 }
 
-test("an irreversible command is held and refused when the user says no", async ($, on) => {
+/** An in-memory store, for the hold tests (the held list is saved between sessions). */
+function memoryStore(on) {
+  const saved = new Map();
+  on("store.get", ($, e) => ({ value: saved.get(e.key) }));
+  on("store.set", ($, e) => (saved.set(e.key, e.value), { value: undefined }));
+  on("store.delete", ($, e) => (saved.delete(e.key), { value: undefined }));
+}
+
+test("an irreversible command is set aside without a question, and Claude is told to carry on", async ($, on) => {
+  mock.clock(on, { now: Date.parse("2026-10-25T12:00:00Z") });
+  memoryStore(on);
   const ran: string[] = [];
-  answerQuestion(on, "Don't run it", ran);
+  const asked: string[] = [];
+  on("tool.call", ($, e) => {
+    if (e.tool === "AskUserQuestion") asked.push(e.questions[0].question);
+    else ran.push(e.command);
+    return { result: "ok" };
+  });
 
   const result = await $.tool.call({ tool: "Bash", command: "rm -rf build" });
 
-  expect(result.deny).toContain("Praxis held this deletion command");
+  expect(result.deny).toContain("Praxis set this deletion command aside");
+  expect(result.deny).toContain('reply "ok"');
+  expect(asked).toEqual([]);
   expect(ran).toEqual([]);
 });
 
-test("an irreversible command runs when the user says yes", async ($, on) => {
+test("the person's own ok lets the held command through once, exactly as written", async ($, on) => {
+  mock.clock(on, { now: Date.parse("2026-10-25T12:00:00Z") });
+  memoryStore(on);
   const ran: string[] = [];
-  answerQuestion(on, "Run it", ran);
+  on("tool.call", ($, e) => (ran.push(e.command), { result: "ok" }));
+  on("prompt.submit", ($, e) => e);
 
-  const result = await $.tool.call({ tool: "Bash", command: "git push --force origin main" });
+  await $.tool.call({ tool: "Bash", command: "git push --force origin main" });
+  const submitted = await $.prompt.submit({ text: "ok", origin: { kind: "composer" }, wait: false } as any);
+  expect(JSON.stringify(submitted)).toContain("git push --force origin main");
 
-  expect(result.result).toBe("ok");
+  const first = await $.tool.call({ tool: "Bash", command: "git push --force origin main" });
+  expect(first.result).toBe("ok");
+  const again = await $.tool.call({ tool: "Bash", command: "git push --force origin main" });
+  expect(again.deny).toContain("set this");
   expect(ran).toEqual(["git push --force origin main"]);
+});
+
+test("an ok that is not the person's own (a plugin's) approves nothing", async ($, on) => {
+  mock.clock(on, { now: Date.parse("2026-10-25T12:00:00Z") });
+  memoryStore(on);
+  const ran: string[] = [];
+  on("tool.call", ($, e) => (ran.push(e.command), { result: "ok" }));
+  on("prompt.submit", ($, e) => e);
+
+  await $.tool.call({ tool: "Bash", command: "rm -rf build" });
+  await $.prompt.submit({ text: "ok", origin: { kind: "plugin", name: "other" }, wait: false } as any);
+  const result = await $.tool.call({ tool: "Bash", command: "rm -rf build" });
+
+  expect(result.deny).toBeDefined();
+  expect(ran).toEqual([]);
 });
 
 test("a background agent's run (CREW_WORKER) is left alone: no hold, no scan", async ($, on) => {
